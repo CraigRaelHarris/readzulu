@@ -1,0 +1,5 @@
+# Rust build output
+target/
+
+# SpeechGen API config (contains a secret token - never commit)
+speechgen-tts.txt
