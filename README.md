@@ -2,13 +2,14 @@
 
 A basic Windows desktop app for reading Zulu stories with instant word translations.
 
-Built with [Rust](https://www.rust-lang.org/) and [egui](https://github.com/emilk/egui) (via `eframe`). The stories and the dictionary are text files embedded into the executable at compile time — no external files are needed at runtime.
+Built with [Rust](https://www.rust-lang.org/) and [egui](https://github.com/emilk/egui) (via `eframe`). The three built-in stories and the dictionary are text files embedded into the executable at compile time — no external files are needed at runtime. Additional stories can be imported at runtime from the app itself (see **Add story** below).
 
 ## What it does
 
 - Shows a Zulu story as read-only text in the main area of the window.
 - Hover the mouse over any word and its meaning appears in the translation box at the top right.
 - **Next story** button (top left) advances to the next story, wrapping around to the first.
+- **Add story…** button opens a file dialog to import any text file as a new story. The file is copied into the `stories` directory, the app switches to it immediately, and any words not yet in `words.txt` are appended there as empty `word =` entries so you can fill in their meanings (see below).
 - **Read aloud** button plays the story's related audio file (`stories/story1.mp3` for `stories/story1.txt`). If that file does not exist, it is created with the free [Crikk Zulu text-to-speech](https://crikk.com/text-to-speech/zulu) tool, saved for next time, and played. While speaking, the button turns into **Stop**.
 - Zoom the story text in or out:
   - Touchpad pinch gesture (two fingers expand/contract)
@@ -39,6 +40,15 @@ voice = zu-ZA-ThembaNeural
 The two isiZulu voices are `zu-ZA-ThandoNeural` (female) and `zu-ZA-ThembaNeural` (male).
 
 Generated `stories/*.mp3` files are runtime artifacts — they are listed in `.gitignore`. Remove that line if you want to keep curated audio files in the repository.
+
+## Adding a story
+
+Press **Add story…** and pick a `.txt` file. The app:
+
+1. Copies it into the `stories` directory (renaming to `name-2.txt` etc. if a story with that name already exists) and shows it immediately.
+2. Scans its words and appends every word that is not yet in `words.txt` as a line like `word =` — with an empty meaning. Open `words.txt`, fill in the meanings next to those lines, and the hover translations (and `Read aloud`) pick them up the next time the app starts.
+
+Imported stories (and their related audio files) behave exactly like the built-ins: they are loaded on startup, and `Read aloud` plays or creates `stories/<name>.mp3` for them. The `stories` directory is looked up next to the current working directory first, then next to `readzulu.exe`.
 
 ## Project layout
 
@@ -82,7 +92,7 @@ Run the unit tests:
 cargo test
 ```
 
-The tests verify punctuation handling, case-insensitive dictionary lookups, the voice config parser, audio file-name derivation, ID3/chunking helpers for the Crikk synthesis path, and that every word used in every story has a dictionary entry — so a failing test tells you exactly which word is missing a translation.
+The tests verify punctuation handling, case-insensitive dictionary lookups, the voice config parser, audio file-name derivation, the story-import word extraction, ID3/chunking helpers for the Crikk synthesis path, and that every word used in every built-in story has a dictionary entry — so a failing test tells you exactly which word is missing a translation. (Two additional tests are `#[ignore]`d: one hits the live Crikk API, one performs a full story import; run them with `cargo test -- --ignored`.)
 
 ## Adding content
 
@@ -92,18 +102,25 @@ The tests verify punctuation handling, case-insensitive dictionary lookups, the 
 newword = its meaning
 ```
 
-**Add a story:** create `stories/story4.txt`, then register it in `src/main.rs` by extending the `STORIES` and `STORY_FILES` constants:
+**Add a story:** press **Add story…** in the app (see above), or drop a `.txt` file into the `stories` directory — every `.txt` file found there on startup is loaded as a story. To ship a story inside the executable as a built-in instead, create `stories/story4.txt`, then register it in `src/main.rs` by extending the table in `builtin_stories()`:
 
 ```rust
-const STORIES: [&str; 4] = [
-    include_str!("../stories/story1.txt"),
-    include_str!("../stories/story2.txt"),
-    include_str!("../stories/story3.txt"),
-    include_str!("../stories/story4.txt"),
-];
-const STORY_FILES: [&str; STORIES.len()] = ["story1.txt", "story2.txt", "story3.txt", "story4.txt"];
+fn builtin_stories() -> Vec<Story> {
+    [
+        ("story1.txt", include_str!("../stories/story1.txt")),
+        ("story2.txt", include_str!("../stories/story2.txt")),
+        ("story3.txt", include_str!("../stories/story3.txt")),
+        ("story4.txt", include_str!("../stories/story4.txt")),
+    ]
+    .into_iter()
+    .map(|(name, text)| Story {
+        name: name.to_owned(),
+        text: text.to_owned(),
+    })
+    .collect()
+}
 ```
 
-The entry in `STORY_FILES` names the text file and determines the related audio file names (`story4.mp3` / `story4.wav`).
+The story's name determines its related audio files (`story4.mp3` / `story4.wav`).
 
-Because everything is embedded with `include_str!`, you must rebuild (`cargo build --release`) after editing stories or the dictionary for changes to appear in the app.
+Because the built-ins and the base dictionary are embedded with `include_str!`, you must rebuild (`cargo build --release`) after editing them for changes to appear in the app; stories and words added at runtime (via **Add story…**) are picked up without a rebuild.
