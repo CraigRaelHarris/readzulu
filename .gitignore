@@ -1,5 +1,8 @@
 # Rust build output
 target/
 
-# SpeechGen API config (contains a secret token - never commit)
+# Legacy SpeechGen API config (contains a secret token - never commit)
 speechgen-tts.txt
+
+# Optional Crikk voice override
+crikk-tts.txt

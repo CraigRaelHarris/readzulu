@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ const STORIES: [&str; 3] = [
     include_str!("../stories/story2.txt"),
     include_str!("../stories/story3.txt"),
 ];
+const STORY_FILES: [&str; STORIES.len()] = ["story1.txt", "story2.txt", "story3.txt"];
 
 const DEFAULT_FONT_SIZE: f32 = 16.0;
 const MIN_FONT_SIZE: f32 = 8.0;
@@ -18,11 +20,15 @@ const ZOOM_STEP: f32 = 1.25;
 
 const LIGHT_THEME_TEXT_COLOR: egui::Color32 = egui::Color32::from_gray(30);
 
-const TTS_CONFIG_FILE: &str = "speechgen-tts.txt";
-const DEFAULT_TTS_VOICE: &str = "Thando";
-const SPEECHGEN_API: &str = "https://speechgen.io/index.php?r=api/text";
+const TTS_CONFIG_FILE: &str = "crikk-tts.txt";
+const DEFAULT_TTS_VOICE: &str = "zu-ZA-ThandoNeural";
+const CRIKK_TTS_API: &str = "https://crikk.com/api/tts/guest";
+const CRIKK_TTS_PAGE: &str = "https://crikk.com/text-to-speech/zulu";
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
 const TTS_TIMEOUT: Duration = Duration::from_secs(60);
 const TTS_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const CRIKK_TEXT_LIMIT: usize = 5000;
+const AUDIO_EXTENSIONS: [&str; 2] = ["mp3", "wav"];
 
 fn load_dict() -> HashMap<String, String> {
     let mut dict = HashMap::new();
@@ -40,107 +46,184 @@ fn normalize(word: &str) -> &str {
 
 #[derive(Clone)]
 struct TtsConfig {
-    token: Option<String>,
-    email: String,
     voice: String,
 }
 
-impl TtsConfig {
-    fn is_ready(&self) -> bool {
-        self.token.as_deref().is_some_and(|t| !t.is_empty()) && !self.email.is_empty()
-    }
-}
-
 fn parse_tts_config(text: &str) -> TtsConfig {
-    let mut config = TtsConfig {
-        token: None,
-        email: String::new(),
-        voice: DEFAULT_TTS_VOICE.to_owned(),
-    };
-    let text = text.trim_start_matches('\u{feff}');
-    for line in text.lines() {
+    let mut voice = None;
+    for line in text.trim_start_matches('\u{feff}').lines() {
         if let Some((name, value)) = line.split_once('=') {
-            let value = value.trim();
-            match name.trim().to_lowercase().as_str() {
-                "token" => config.token = Some(value.to_owned()),
-                "email" => config.email = value.to_owned(),
-                "voice" if !value.is_empty() => config.voice = value.to_owned(),
-                _ => {}
+            if name.trim().eq_ignore_ascii_case("voice") {
+                let value = value.trim();
+                if !value.is_empty() {
+                    voice = Some(value.to_owned());
+                }
             }
         }
     }
-    config
+    TtsConfig {
+        voice: voice.unwrap_or_else(|| DEFAULT_TTS_VOICE.to_owned()),
+    }
 }
 
 fn load_tts_config() -> TtsConfig {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.to_owned()));
-    for dir in exe_dir.into_iter().chain(std::env::current_dir().ok()) {
+    for dir in std::env::current_dir().ok().into_iter().chain(exe_dir) {
         if let Ok(text) = std::fs::read_to_string(dir.join(TTS_CONFIG_FILE)) {
             return parse_tts_config(&text);
         }
     }
     TtsConfig {
-        token: None,
-        email: String::new(),
         voice: DEFAULT_TTS_VOICE.to_owned(),
     }
 }
 
-/// The API returns `status` as a JSON number in some responses and as a
-/// string in others, so accept both.
-fn json_status(value: &serde_json::Value) -> Option<i64> {
-    value
-        .as_i64()
-        .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
-}
-
-fn fetch_story_wav(config: &TtsConfig, story: &str) -> Result<Vec<u8>, String> {
-    let synth_response = ureq::post(SPEECHGEN_API)
-        .config()
-        .timeout_global(Some(TTS_TIMEOUT))
-        .build()
-        .send_form([
-            ("token", config.token.as_deref().unwrap_or_default()),
-            ("email", config.email.as_str()),
-            ("voice", config.voice.as_str()),
-            ("text", story),
-            ("format", "wav"),
-        ])
-        .map_err(|e| match e {
-            ureq::Error::StatusCode(code) => format!(
-                "SpeechGen error: HTTP {code} (check token/email in {TTS_CONFIG_FILE})"
-            ),
-            other => format!("SpeechGen error: {other}"),
-        })?;
-    let result: serde_json::Value = synth_response
-        .into_body()
-        .read_json()
-        .map_err(|e| format!("SpeechGen error: {e}"))?;
-    match json_status(&result["status"]) {
-        Some(1) => {}
-        _ => {
-            let error = result["error"]
-                .as_str()
-                .unwrap_or("synthesis failed (no error message)")
-                .to_owned();
-            return Err(format!("SpeechGen error: {error}"));
+/// Directories that may hold audio files related to a story, in lookup order.
+fn audio_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join("stories"));
+    }
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.to_owned()))
+    {
+        let dir = exe_dir.join("stories");
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
         }
     }
-    let file_url = result["file"]
-        .as_str()
-        .ok_or_else(|| "SpeechGen error: no file link in response".to_owned())?;
-    let audio_response = ureq::get(file_url)
-        .config()
-        .timeout_global(Some(TTS_TIMEOUT))
-        .build()
-        .call()
-        .map_err(|e| format!("SpeechGen audio download failed: {e}"))?;
-    audio_response
-        .into_body()
-        .read_to_vec()
-        .map_err(|e| format!("SpeechGen audio download failed: {e}"))
+    dirs
+}
+
+fn story_file_stem(story_file: &str) -> &str {
+    story_file
+        .rsplit_once('.')
+        .map_or(story_file, |(stem, _)| stem)
+}
+
+fn audio_candidates(story_file: &str) -> Vec<String> {
+    let stem = story_file_stem(story_file);
+    AUDIO_EXTENSIONS
+        .iter()
+        .map(|ext| format!("{stem}.{ext}"))
+        .collect()
+}
+
+/// Reads the audio file related to a story (e.g. `stories/story1.mp3` for
+/// `stories/story1.txt`), if one exists on disk.
+fn load_related_audio(story_file: &str) -> Option<Vec<u8>> {
+    for dir in audio_search_dirs() {
+        for name in audio_candidates(story_file) {
+            if let Ok(bytes) = std::fs::read(dir.join(name)) {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+/// Writes synthesized audio next to the story text so it is reused on the
+/// next run. Returns an error message instead of the audio on failure.
+fn save_related_audio(story_file: &str, bytes: &[u8]) -> Result<(), String> {
+    let dirs = audio_search_dirs();
+    let dir = match dirs.iter().find(|d| d.is_dir()) {
+        Some(existing) => existing.clone(),
+        None => dirs
+            .first()
+            .cloned()
+            .ok_or_else(|| "no directory to save audio in".to_owned())?,
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let path = dir.join(format!("{}.mp3", story_file_stem(story_file)));
+    std::fs::write(&path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Strips a leading ID3v2 tag so concatenated chunks decode as one stream.
+fn strip_id3_tag(bytes: &[u8]) -> &[u8] {
+    if bytes.len() >= 10 && &bytes[0..3] == b"ID3" {
+        let size = ((bytes[6] as usize & 0x7f) << 21)
+            | ((bytes[7] as usize & 0x7f) << 14)
+            | ((bytes[8] as usize & 0x7f) << 7)
+            | (bytes[9] as usize & 0x7f);
+        let end = 10 + size;
+        if bytes.len() >= end {
+            return &bytes[end..];
+        }
+    }
+    bytes
+}
+
+/// Splits text into chunks of at most `limit` characters, breaking at word
+/// boundaries (or hard-splitting single words longer than the limit).
+fn split_text_chunks(text: &str, limit: usize) -> Vec<String> {
+    fn flush(chunks: &mut Vec<String>, current: &mut String) {
+        if !current.is_empty() {
+            chunks.push(std::mem::take(current));
+        }
+    }
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if !current.is_empty() && current.len() + 1 + word.len() > limit {
+            flush(&mut chunks, &mut current);
+        }
+        let mut rest = word;
+        while rest.len() > limit {
+            let mut cut = limit;
+            while !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            chunks.push(rest[..cut].to_owned());
+            rest = &rest[cut..];
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(rest);
+    }
+    flush(&mut chunks, &mut current);
+    chunks
+}
+
+fn crikk_http_error(code: u16) -> String {
+    match code {
+        400 => "Crikk error: HTTP 400 (text or voice rejected)".to_owned(),
+        429 => "Crikk error: HTTP 429 (guest usage limit reached, try again later)".to_owned(),
+        other => format!("Crikk error: HTTP {other}"),
+    }
+}
+
+/// Synthesizes the story via the free Crikk Zulu text-to-speech tool and
+/// returns MP3 bytes.
+fn fetch_story_audio(voice: &str, story: &str) -> Result<Vec<u8>, String> {
+    let chunks = split_text_chunks(story, CRIKK_TEXT_LIMIT);
+    if chunks.is_empty() {
+        return Err("The story is empty - nothing to speak".to_owned());
+    }
+    let mut audio = Vec::new();
+    for chunk in chunks {
+        let response = ureq::post(CRIKK_TTS_API)
+            .config()
+            .timeout_global(Some(TTS_TIMEOUT))
+            .build()
+            .header("User-Agent", BROWSER_USER_AGENT)
+            .header("Referer", CRIKK_TTS_PAGE)
+            .header("Origin", "https://crikk.com")
+            .send_json(serde_json::json!({ "text": chunk, "voice": voice }))
+            .map_err(|e| match e {
+                ureq::Error::StatusCode(code) => crikk_http_error(code),
+                other => format!("Crikk error: {other}"),
+            })?;
+        let bytes = response
+            .into_body()
+            .read_to_vec()
+            .map_err(|e| format!("Crikk error: {e}"))?;
+        audio.extend_from_slice(strip_id3_tag(&bytes));
+    }
+    Ok(audio)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -151,8 +234,15 @@ enum TtsState {
 }
 
 enum TtsEvent {
-    Loaded { story: usize, wav: Vec<u8> },
-    Error { story: usize, message: String },
+    Loaded {
+        story: usize,
+        audio: Vec<u8>,
+        warning: Option<String>,
+    },
+    Error {
+        story: usize,
+        message: String,
+    },
 }
 
 struct ReaderApp {
@@ -163,7 +253,7 @@ struct ReaderApp {
     tts_config: TtsConfig,
     tts_state: TtsState,
     tts_message: Option<String>,
-    wav_cache: Vec<Option<Vec<u8>>>,
+    audio_cache: Vec<Option<Vec<u8>>>,
     device_sink: Option<rodio::MixerDeviceSink>,
     tts_player: Option<rodio::Player>,
     tts_tx: Sender<TtsEvent>,
@@ -181,7 +271,7 @@ impl ReaderApp {
             tts_config: load_tts_config(),
             tts_state: TtsState::Idle,
             tts_message: None,
-            wav_cache: STORIES.iter().map(|_| None).collect(),
+            audio_cache: STORIES.iter().map(|_| None).collect(),
             device_sink: None,
             tts_player: None,
             tts_tx,
@@ -201,38 +291,43 @@ impl ReaderApp {
     }
 
     fn start_tts(&mut self) {
-        if !self.tts_config.is_ready() {
-            self.tts_message = Some(format!(
-                "SpeechGen TTS not set up: create {TTS_CONFIG_FILE} next to readzulu.exe with lines 'token = <api token>' and 'email = <account email>'"
-            ));
-            return;
-        }
         self.tts_message = None;
-        if let Some(wav) = self.wav_cache[self.story_index].clone() {
-            self.play_wav(&wav);
+        if let Some(audio) = self.audio_cache[self.story_index].clone() {
+            self.play_audio(&audio);
             return;
         }
         self.tts_state = TtsState::Fetching(self.story_index);
-        let config = self.tts_config.clone();
+        let voice = self.tts_config.voice.clone();
         let story = STORIES[self.story_index].to_owned();
+        let story_file = STORY_FILES[self.story_index].to_owned();
         let story_index = self.story_index;
         let tx = self.tts_tx.clone();
         std::thread::spawn(move || {
-            let event = match fetch_story_wav(&config, &story) {
-                Ok(wav) => TtsEvent::Loaded {
-                    story: story_index,
-                    wav,
-                },
-                Err(message) => TtsEvent::Error {
-                    story: story_index,
-                    message,
+            let (audio, warning) = match load_related_audio(&story_file) {
+                Some(bytes) => (bytes, None),
+                None => match fetch_story_audio(&voice, &story) {
+                    Ok(bytes) => {
+                        let warning = save_related_audio(&story_file, &bytes).err();
+                        (bytes, warning)
+                    }
+                    Err(message) => {
+                        let _ = tx.send(TtsEvent::Error {
+                            story: story_index,
+                            message,
+                        });
+                        return;
+                    }
                 },
             };
-            let _ = tx.send(event);
+            let _ = tx.send(TtsEvent::Loaded {
+                story: story_index,
+                audio,
+                warning,
+            });
         });
     }
 
-    fn play_wav(&mut self, wav: &[u8]) {
+    fn play_audio(&mut self, audio: &[u8]) {
         if self.device_sink.is_none() {
             match rodio::DeviceSinkBuilder::open_default_sink() {
                 Ok(sink) => self.device_sink = Some(sink),
@@ -244,7 +339,7 @@ impl ReaderApp {
             }
         }
         let play_result = match self.device_sink.as_ref() {
-            Some(sink) => rodio::play(sink.mixer(), Cursor::new(wav.to_vec())),
+            Some(sink) => rodio::play(sink.mixer(), Cursor::new(audio.to_vec())),
             None => return,
         };
         match play_result {
@@ -267,12 +362,19 @@ impl ReaderApp {
     fn process_tts_events(&mut self) {
         while let Ok(event) = self.tts_rx.try_recv() {
             match event {
-                TtsEvent::Loaded { story, wav } => {
+                TtsEvent::Loaded {
+                    story,
+                    audio,
+                    warning,
+                } => {
                     let is_pending_fetch =
                         matches!(self.tts_state, TtsState::Fetching(s) if s == story);
-                    self.wav_cache[story] = Some(wav.clone());
+                    self.audio_cache[story] = Some(audio.clone());
                     if is_pending_fetch {
-                        self.play_wav(&wav);
+                        self.play_audio(&audio);
+                        if self.tts_message.is_none() {
+                            self.tts_message = warning;
+                        }
                     }
                 }
                 TtsEvent::Error { story, message } => {
@@ -326,7 +428,7 @@ impl eframe::App for ReaderApp {
                     };
                     if ui
                         .add_enabled(tts_enabled, egui::Button::new(tts_label))
-                        .on_hover_text("Speak this story in isiZulu (SpeechGen.io)")
+                        .on_hover_text("Speak this story in isiZulu (Crikk text-to-speech)")
                         .clicked()
                     {
                         match self.tts_state {
@@ -440,6 +542,14 @@ mod tests {
     }
 
     #[test]
+    fn every_story_has_a_registered_file_name() {
+        assert_eq!(STORIES.len(), STORY_FILES.len());
+        for file in STORY_FILES {
+            assert!(file.ends_with(".txt"), "story file {file} lacks .txt");
+        }
+    }
+
+    #[test]
     fn zoom_in_and_out_clamp_to_bounds() {
         let mut app = ReaderApp::new();
         assert_eq!(app.font_size, DEFAULT_FONT_SIZE);
@@ -454,64 +564,133 @@ mod tests {
     }
 
     #[test]
-    fn tts_config_parses_token_email_and_voice() {
-        let config = parse_tts_config("\u{feff}token = abc123\r\nemail = me@example.com\r\n\r\nvoice = Themba\r\n");
-        assert_eq!(config.token.as_deref(), Some("abc123"));
-        assert_eq!(config.email, "me@example.com");
-        assert_eq!(config.voice, "Themba");
-        assert!(config.is_ready());
+    fn tts_config_parses_voice_override() {
+        let config = parse_tts_config("\u{feff}voice = zu-ZA-ThembaNeural\r\n");
+        assert_eq!(config.voice, "zu-ZA-ThembaNeural");
     }
 
     #[test]
-    fn tts_config_defaults_when_missing_or_incomplete() {
-        let config = parse_tts_config("");
-        assert!(config.token.is_none());
-        assert_eq!(config.voice, DEFAULT_TTS_VOICE);
-        assert!(!config.is_ready());
-
-        let config = parse_tts_config("email = me@example.com");
-        assert!(config.token.is_none());
-        assert!(!config.is_ready());
-
-        let config = parse_tts_config("token = t");
-        assert!(!config.is_ready());
-        let config = parse_tts_config("token = t\nemail = me@example.com");
-        assert!(config.is_ready());
+    fn tts_config_defaults_when_missing_or_empty() {
+        assert_eq!(parse_tts_config("").voice, DEFAULT_TTS_VOICE);
+        assert_eq!(parse_tts_config("voice =\n").voice, DEFAULT_TTS_VOICE);
+        assert_eq!(parse_tts_config("token = x\nemail = y").voice, DEFAULT_TTS_VOICE);
     }
 
     #[test]
-    fn json_status_accepts_numbers_and_strings() {
-        assert_eq!(json_status(&serde_json::json!(1)), Some(1));
-        assert_eq!(json_status(&serde_json::from_str::<serde_json::Value>("\"1\"").unwrap()), Some(1));
-        assert_eq!(json_status(&serde_json::json!("ready")), None);
-        assert_eq!(json_status(&serde_json::Value::Null), None);
+    fn audio_candidates_prefer_generated_mp3_then_wav() {
+        assert_eq!(
+            audio_candidates("story1.txt"),
+            vec!["story1.mp3".to_owned(), "story1.wav".to_owned()]
+        );
+        assert_eq!(
+            audio_candidates("notes.txt"),
+            vec!["notes.mp3".to_owned(), "notes.wav".to_owned()]
+        );
     }
 
     #[test]
-    fn tts_wav_cache_has_slot_per_story() {
+    fn story_file_stem_handles_missing_extension() {
+        assert_eq!(story_file_stem("story1.txt"), "story1");
+        assert_eq!(story_file_stem("story1"), "story1");
+    }
+
+    #[test]
+    fn strip_id3_tag_removes_leading_tag_and_keeps_frames() {
+        let tag = [
+            b'I', b'D', b'3', 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
+        ];
+        let mut bytes = tag.to_vec();
+        bytes.extend_from_slice(&[0x00; 5]); // tag payload counted by the size field
+        bytes.extend_from_slice(&[0xff, 0xfb, 0x90, 0x00, 0x00]);
+        assert_eq!(strip_id3_tag(&bytes), &[0xff, 0xfb, 0x90, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn strip_id3_tag_leaves_plain_audio_untouched() {
+        let bytes = [0xff, 0xfb, 0x90, 0x00, 0x00];
+        assert_eq!(strip_id3_tag(&bytes), &bytes);
+        assert_eq!(strip_id3_tag(b"ID3"), b"ID3");
+    }
+
+    #[test]
+    fn split_text_chunks_keeps_short_text_as_one_chunk() {
+        let chunks = split_text_chunks("Sawubona igama lami", CRIKK_TEXT_LIMIT);
+        assert_eq!(chunks, vec!["Sawubona igama lami".to_owned()]);
+    }
+
+    #[test]
+    fn split_text_chunks_respects_limit_at_word_boundaries() {
+        let text = "aaa bbb ccc ddd";
+        let chunks = split_text_chunks(text, 7);
+        assert_eq!(chunks, vec!["aaa bbb".to_owned(), "ccc ddd".to_owned()]);
+    }
+
+    #[test]
+    fn split_text_chunks_hard_splits_oversized_words() {
+        let chunks = split_text_chunks("aaaaaaaaaa", 4);
+        assert_eq!(
+            chunks,
+            vec!["aaaa".to_owned(), "aaaa".to_owned(), "aa".to_owned()]
+        );
+    }
+
+    #[test]
+    fn split_text_chunks_empty_text_yields_no_chunks() {
+        assert!(split_text_chunks("   ", CRIKK_TEXT_LIMIT).is_empty());
+    }
+
+    #[test]
+    fn crikk_http_error_mentions_status() {
+        assert!(crikk_http_error(500).contains("HTTP 500"));
+        assert!(crikk_http_error(429).contains("429"));
+    }
+
+    #[test]
+    #[ignore = "hits the live Crikk API - run explicitly with cargo test -- --ignored"]
+    fn crikk_guest_api_synthesizes_zulu_mp3() {
+        let audio = fetch_story_audio(DEFAULT_TTS_VOICE, "Sawubona.")
+            .expect("Crikk guest TTS should succeed");
+        assert!(!audio.is_empty());
+        assert!(audio.len() >= 4);
+        let starts_with_frame = audio[0] == 0xff && (audio[1] & 0xe0) == 0xe0;
+        assert!(starts_with_frame, "expected an MPEG frame sync, got {:02x?}", &audio[0..4]);
+    }
+
+    #[test]
+    fn related_audio_save_and_load_roundtrip() {
+        let story_file = "roundtrip-test-story.txt";
+        let bytes = vec![0xff, 0xfb, 1, 2, 3, 4];
+        save_related_audio(story_file, &bytes).expect("save should succeed");
+        let loaded = load_related_audio(story_file).expect("saved audio should be found");
+        assert_eq!(loaded, bytes);
+        let dirs = audio_search_dirs();
+        let saved_in = dirs
+            .iter()
+            .find(|dir| dir.join("roundtrip-test-story.mp3").exists());
+        assert!(saved_in.is_some(), "audio should be saved in a stories directory");
+        for dir in dirs {
+            let _ = std::fs::remove_file(dir.join("roundtrip-test-story.mp3"));
+        }
+        assert!(load_related_audio(story_file).is_none());
+    }
+
+    #[test]
+    fn tts_audio_cache_has_slot_per_story() {
         let app = ReaderApp::new();
-        assert_eq!(app.wav_cache.len(), STORIES.len());
-        assert!(app.wav_cache.iter().all(|slot| slot.is_none()));
-    }
-
-    #[test]
-    fn start_tts_without_config_shows_setup_hint() {
-        let mut app = ReaderApp::new();
-        app.tts_config.token = None;
-        app.tts_config.email.clear();
-        app.start_tts();
-        assert_eq!(app.tts_state, TtsState::Idle);
-        assert!(app.tts_message.as_deref().unwrap().contains("speechgen-tts.txt"));
+        assert_eq!(app.audio_cache.len(), STORIES.len());
+        assert!(app.audio_cache.iter().all(|slot| slot.is_none()));
     }
 
     #[test]
     fn tts_loaded_event_is_cached_for_later_replay() {
         let mut app = ReaderApp::new();
-        let _ = app
-            .tts_tx
-            .send(TtsEvent::Loaded { story: 1, wav: vec![7, 7, 7] });
+        let _ = app.tts_tx.send(TtsEvent::Loaded {
+            story: 1,
+            audio: vec![7, 7, 7],
+            warning: None,
+        });
         app.process_tts_events();
-        assert_eq!(app.wav_cache[1], Some(vec![7, 7, 7]));
+        assert_eq!(app.audio_cache[1], Some(vec![7, 7, 7]));
         assert_eq!(app.tts_state, TtsState::Idle);
     }
 
@@ -537,11 +716,12 @@ mod tests {
         });
         let _ = app.tts_tx.send(TtsEvent::Loaded {
             story: 2,
-            wav: vec![1, 2, 3],
+            audio: vec![1, 2, 3],
+            warning: None,
         });
         app.process_tts_events();
         assert_eq!(app.tts_state, TtsState::Fetching(0));
         assert!(app.tts_message.is_none());
-        assert_eq!(app.wav_cache[2], Some(vec![1, 2, 3]));
+        assert_eq!(app.audio_cache[2], Some(vec![1, 2, 3]));
     }
 }
